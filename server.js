@@ -1,4 +1,7 @@
-// AI Filter for MACD Basket EA — Gemini as a veto filter only.
+// AI Filter for the Stochastic Basket EA — Gemini as a veto filter only.
+// The EA already decided direction, lot and target. Gemini only answers allow=true/false.
+// Node 18+. Deploy on Render / Railway / Fly / a VPS.
+
 import express from 'express';
 import crypto from 'node:crypto';
 
@@ -12,8 +15,8 @@ const FILTER_TOKEN = process.env.FILTER_TOKEN || '';
 const RATE_LIMIT   = parseInt(process.env.RATE_LIMIT_PER_MIN || '30', 10);
 const CACHE_TTL_MS = parseInt(process.env.CACHE_TTL_MS || '8000', 10);
 
-if (!GEMINI_KEY)   console.warn('WARN: GEMINI_API_KEY not set');
-if (!FILTER_TOKEN) console.warn('WARN: FILTER_TOKEN not set');
+if (!GEMINI_KEY)   console.warn('WARN: GEMINI_API_KEY not set — filter will fail open.');
+if (!FILTER_TOKEN) console.warn('WARN: FILTER_TOKEN not set — endpoint rejects all calls.');
 
 const rateMap  = new Map();
 const cacheMap = new Map();
@@ -32,16 +35,21 @@ function cacheGet(h) {
 }
 function cacheSet(h, r) { cacheMap.set(h, { exp: Date.now() + CACHE_TTL_MS, result: r }); }
 
-const SYS_PROMPT = `You are a redundant risk filter for a retail trading bot. The EA already decided the trade. You only answer allow=true or allow=false.
+const SYS_PROMPT = `You are a redundant risk filter for a retail trading bot. The EA already decided the trade: direction (BUY or SELL), lot size and basket target. You cannot change any of those. You only answer allow=true or allow=false.
 
 RULES:
-- Default is allow=true. Block is only for obvious red flags.
-- Block ONLY if: a violent candle against the trade (body >= 3x prior avg), spread more than 3x normal, stale data, or a clean monotone opposing trend over last 10 candles.
-- Do NOT block for "uncertainty" or "mixed signals".
+- Default is allow=true. Block is the exception, only for obvious, concrete red flags.
+- Block ONLY if at least one of these clear flags is present:
+  * Within the last 1-3 candles there is a violent impulse against the trade direction (e.g. the latest candle body is >= 3x the average body of the prior 20 candles and closes against the trade).
+  * The spread is more than 3x its typical value in the same window.
+  * The latest candle is stale (older than 3x the timeframe).
+  * The last 10 candles show a clean, monotone trend directly against the trade with no pullback at all.
+- Do NOT block for "uncertainty", "mixed signals", "possible reversal", or any vague reason. Those are NOT red flags.
+- Do NOT propose alternate directions, sizes, SL or TP.
 - Reply with valid JSON only.
 
 Return ONLY this JSON:
-{"allow": true|false, "reason": "short sentence <=120 chars"}`;
+{"allow": true|false, "reason": "one short sentence, ASCII, <=120 chars"}`;
 
 function buildUserPrompt(b) {
   const c = Array.isArray(b.candles) ? b.candles : [];
@@ -53,10 +61,10 @@ function buildUserPrompt(b) {
     `Server time UTC: ${b.timeUtc}`,
     `Bid: ${b.bid}  Ask: ${b.ask}  Spread: ${b.spreadPoints} points`,
     `EA intent: ${b.direction} basket`,
-    `MACD score: ${ea.score} (lower=${ea.lower}, upper=${ea.upper})`,
-    `Ladder: lot=${ea.ladderLot} target=$${ea.ladderTarget} idx=${ea.ladderIndex} cycle=${ea.cycle}`,
+    `Indicator: ${ea.indicator || 'oscillator'}  K=${ea.score}  D=${ea.d ?? '-'} (lower=${ea.lower}, upper=${ea.upper})`,
+    `Ladder: lot=${ea.ladderLot} target=$${ea.ladderTarget} index=${ea.ladderIndex} cycle=${ea.cycle}`,
     '',
-    `Last ${c.length} closed candles:`,
+    `Last ${c.length} closed candles (oldest first):`,
     lines,
     '',
     'Decide: allow or block. Reply with JSON only.'
@@ -73,7 +81,7 @@ async function callGemini(payload) {
   const r = await fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
-  if (!r.ok) throw new Error(`gemini ${r.status}`);
+  if (!r.ok) throw new Error(`gemini ${r.status} ${(await r.text()).slice(0, 200)}`);
   const data = await r.json();
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const parsed = JSON.parse(text);
@@ -111,4 +119,5 @@ app.post('/api/filter', async (req, res) => {
 app.listen(PORT, () => {
   console.log(`AI filter listening on :${PORT}`);
   console.log(`Model: ${GEMINI_MODEL}`);
+  console.log(`Auth: ${FILTER_TOKEN ? 'enabled' : 'disabled'}`);
 });
